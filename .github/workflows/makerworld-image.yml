@@ -1,0 +1,98 @@
+name: MakerWorld-Image
+
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'makerworld/**'
+      - '.github/workflows/makerworld-image.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: makerworld-image-${{ github.ref }}
+
+env:
+  BASE: zimengxiong/pancakeslicer
+  UPSTREAM: ZimengXiong/PancakeSlicer
+  IMAGE: ghcr.io/analogenby/pancakeslicer
+
+jobs:
+  image:
+    if: github.repository == 'AnalogEnby/PancakeSlicer'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Zeitplan aktiv halten
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/makerworld-image.yml/enable"
+      - name: Bei GHCR anmelden
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Offizielle Version bestimmen
+        id: base
+        run: |
+          docker pull -q "$BASE:latest"
+          label() { docker image inspect "$BASE:latest" --format "{{ index .Config.Labels \"org.opencontainers.image.$1\" }}"; }
+          version=$(label version)
+          revision=$(label revision)
+          [[ "$version" =~ ^[0-9A-Za-z._-]+$ ]] || { echo "Unerwartete Version: $version"; exit 1; }
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || { echo "Unerwartete Revision: $revision"; exit 1; }
+          build=true
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]] && docker manifest inspect "$IMAGE:$version" >/dev/null 2>&1; then
+            build=false
+          fi
+          echo "Offiziell: $version ($revision), bauen: $build"
+          { echo "version=$version"; echo "revision=$revision"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
+      - name: Quellcode dieser Version holen
+        if: steps.base.outputs.build == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ steps.base.outputs.revision }}
+          path: upstream
+          persist-credentials: false
+      - name: Änderung anwenden und bauen
+        if: steps.base.outputs.build == 'true'
+        env:
+          VERSION: ${{ steps.base.outputs.version }}
+        run: |
+          git -C upstream apply --verbose "$GITHUB_WORKSPACE/makerworld/makerworld.patch"
+          docker build -f makerworld/Dockerfile \
+            --build-arg "BASE=$BASE:latest" \
+            --build-arg "REVISION=$GITHUB_SHA" \
+            --build-arg "IMAGE=$IMAGE:$VERSION" \
+            --build-arg "SOURCE_URL=https://github.com/$GITHUB_REPOSITORY" \
+            -t "$IMAGE:$VERSION" -t "$IMAGE:latest" upstream
+      - name: Image testen
+        if: steps.base.outputs.build == 'true'
+        env:
+          VERSION: ${{ steps.base.outputs.version }}
+        run: |
+          docker run -d --name test --cap-drop ALL --security-opt no-new-privileges:true -p 6868:6868 "$IMAGE:$VERSION"
+          for _ in $(seq 30); do
+            if curl -fsS -o /dev/null http://localhost:6868/api/healthz; then ok=1; break; fi
+            sleep 2
+          done
+          [[ "${ok:-}" == 1 ]] || { docker logs test; exit 1; }
+          docker exec test pancakeslicer makerworld status | grep -q 'Not signed in'
+          docker rm -f test
+      - name: Image veröffentlichen
+        if: steps.base.outputs.build == 'true' && github.event_name != 'pull_request'
+        env:
+          VERSION: ${{ steps.base.outputs.version }}
+        run: |
+          docker push "$IMAGE:$VERSION"
+          docker push "$IMAGE:latest"

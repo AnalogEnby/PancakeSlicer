@@ -1,0 +1,47 @@
+name: PR mergen
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Nummer des Pull Requests
+        required: true
+        type: string
+      release:
+        description: Danach das Image veröffentlichen
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+  checks: read
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ inputs.pr }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: PR prüfen
+        run: |
+          [[ "$PR" =~ ^[0-9]+$ ]] || { echo "Ungültige PR-Nummer"; exit 1; }
+          state=$(gh api "repos/$REPO/pulls/$PR" --jq .state)
+          [[ "$state" == open ]] || { echo "PR #$PR ist nicht offen ($state)"; exit 1; }
+          if [[ "$(gh api "repos/$REPO/pulls/$PR" --jq .draft)" == true ]]; then
+            gh pr ready "$PR" --repo "$REPO"
+          fi
+          sha=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
+          bad=$(gh api "repos/$REPO/commits/$sha/check-runs?per_page=100" --jq '[.check_runs[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral") | .name] | join(", ")')
+          [[ -z "$bad" ]] || { echo "Noch nicht grün: $bad"; exit 1; }
+          echo "SHA=$sha" >> "$GITHUB_ENV"
+      - name: Mergen
+        run: gh api -X PUT "repos/$REPO/pulls/$PR/merge" -f merge_method=squash -f sha="$SHA"
+      - name: Image anstoßen
+        if: ${{ inputs.release }}
+        run: gh api -X POST "repos/$REPO/actions/workflows/makerworld-image.yml/dispatches" -f ref=main
