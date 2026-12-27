@@ -2,7 +2,7 @@ name: MakerWorld-Image
 
 on:
   schedule:
-    - cron: '17 5 * * *'
+    - cron: '17 */6 * * *'
   workflow_dispatch:
   pull_request:
     paths:
@@ -26,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
-      contents: read
+      contents: write
       packages: write
       actions: write
     steps:
@@ -56,6 +56,13 @@ jobs:
           fi
           echo "Offiziell: $version ($revision), bauen: $build"
           { echo "version=$version"; echo "revision=$revision"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
+      - name: Fork mit dem Original abgleichen
+        if: steps.base.outputs.build == 'true' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch=main --jq .message ||
+            echo "::warning::Der Fork ließ sich nicht automatisch abgleichen. Das Image wird trotzdem gebaut. Bei Bedarf im Repo auf 'Sync fork' klicken."
       - name: Quellcode dieser Version holen
         if: steps.base.outputs.build == 'true'
         uses: actions/checkout@v7
