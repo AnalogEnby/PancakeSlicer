@@ -1,0 +1,483 @@
+diff --git a/server/cli.go b/server/cli.go
+index ba39d16f..51c66d96 100644
+--- a/server/cli.go
++++ b/server/cli.go
+@@ -38,6 +38,7 @@ const cliHelp = `pancakeslicer COMMAND [flags]   (PANCAKE_URL, PANCAKE_TOKEN; --
+   status [--printer SAVED]              service health or live printer status
+   jobs                                  list slices
+   import-url URL [--name NAME]
++  makerworld login [--with-token] | status | logout   Bambu account for MakerWorld link imports
+   resolve --data JSON|@FILE             resolve a profile selection
+   options                               setting definitions
+   methods [--printer P] | filaments | processes
+@@ -116,6 +117,8 @@ func runCLI(args []string) int {
+ 		err = cliPreview(args[1:])
+ 	case "send", "status", "jobs", "filaments", "processes", "methods", "options", "folders", "resolve", "import-url":
+ 		err = cliResource(args[0], args[1:])
++	case "makerworld":
++		err = cliMakerWorld(args[1:])
+ 	case "help", "-h", "--help":
+ 		fmt.Fprintln(os.Stdout, cliHelp)
+ 		return 0
+diff --git a/server/import_url.go b/server/import_url.go
+index 6e441520..3bfd044b 100644
+--- a/server/import_url.go
++++ b/server/import_url.go
+@@ -207,7 +207,10 @@ func (s *Server) importFromURL(w http.ResponseWriter, r *http.Request) {
+ 	run := func() error {
+ 		target := in.FileURL
+ 		if target == "" {
+-			choices, recognized, e := urlModelPage(ctx, client, u)
++			choices, recognized, e := s.makerWorldModel(ctx, in.URL)
++			if e == nil && !recognized {
++				choices, recognized, e = urlModelPage(ctx, client, u)
++			}
+ 			if e != nil {
+ 				return e
+ 			}
+@@ -229,6 +232,10 @@ func (s *Server) importFromURL(w http.ResponseWriter, r *http.Request) {
+ 		if e != nil {
+ 			return e
+ 		}
++		target, e = s.makerWorldDownload(ctx, target)
++		if e != nil {
++			return e
++		}
+ 		b, name, e := urlFetch(ctx, client, target, "", urlImportLimit)
+ 		if e != nil {
+ 			return e
+diff --git a/server/makerworld.go b/server/makerworld.go
+new file mode 100644
+index 00000000..21a8654e
+--- /dev/null
++++ b/server/makerworld.go
+@@ -0,0 +1,387 @@
++package main
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"flag"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/cookiejar"
++	"net/url"
++	"os"
++	"path/filepath"
++	"regexp"
++	"strings"
++	"time"
++)
++
++var makerWorldAPI = "https://api.bambulab.com"
++var makerWorldSignIn = "https://bambulab.com"
++
++const makerWorldAgent = "PancakeSlicer (MakerWorld import)"
++
++var makerWorldProfile = regexp.MustCompile(`profileId-(\d+)`)
++var makerWorldInstance = regexp.MustCompile(`^/v1/design-service/instance/\d+/f3mf$`)
++
++type makerWorldSession struct {
++	Token   string    `json:"token"`
++	Created time.Time `json:"created"`
++}
++
++func makerWorldSessionPath(dataDir string) string {
++	return filepath.Join(dataDir, "makerworld", "session.json")
++}
++
++func loadMakerWorldSession(dataDir string) (*makerWorldSession, error) {
++	raw, err := os.ReadFile(makerWorldSessionPath(dataDir))
++	if errors.Is(err, os.ErrNotExist) {
++		return nil, nil
++	}
++	if err != nil {
++		return nil, err
++	}
++	var session makerWorldSession
++	if err := json.Unmarshal(raw, &session); err != nil || session.Token == "" {
++		return nil, errors.New("the saved MakerWorld sign-in is unreadable")
++	}
++	return &session, nil
++}
++
++func saveMakerWorldSession(dataDir, token string) error {
++	raw, err := json.Marshal(makerWorldSession{Token: token, Created: time.Now().UTC()})
++	if err != nil {
++		return err
++	}
++	return durableWrite(makerWorldSessionPath(dataDir), raw)
++}
++
++func makerWorldClient() *http.Client {
++	return &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
++		return http.ErrUseLastResponse
++	}}
++}
++
++func makerWorldRequest(ctx context.Context, client *http.Client, method, target, token string, headers map[string]string, in, out any) (int, string, error) {
++	var body io.Reader
++	if in != nil {
++		raw, err := json.Marshal(in)
++		if err != nil {
++			return 0, "", err
++		}
++		body = bytes.NewReader(raw)
++	}
++	req, err := http.NewRequestWithContext(ctx, method, target, body)
++	if err != nil {
++		return 0, "", err
++	}
++	req.Header.Set("User-Agent", makerWorldAgent)
++	req.Header.Set("Accept", "application/json")
++	if in != nil {
++		req.Header.Set("Content-Type", "application/json")
++	}
++	if token != "" {
++		req.Header.Set("Authorization", "Bearer "+token)
++	}
++	for key, value := range headers {
++		req.Header.Set(key, value)
++	}
++	resp, err := client.Do(req)
++	if err != nil {
++		return 0, "", err
++	}
++	defer resp.Body.Close()
++	raw, err := io.ReadAll(io.LimitReader(resp.Body, urlMetadataLimit+1))
++	if err != nil {
++		return resp.StatusCode, "", err
++	}
++	if int64(len(raw)) > urlMetadataLimit {
++		return resp.StatusCode, "", errors.New("Bambu's answer is too large")
++	}
++	var failure struct {
++		Message string `json:"message"`
++		Error   string `json:"error"`
++	}
++	json.Unmarshal(raw, &failure)
++	message := failure.Error
++	if message == "" {
++		message = failure.Message
++	}
++	if resp.StatusCode == 200 && out != nil {
++		if err := json.Unmarshal(raw, out); err != nil {
++			return resp.StatusCode, message, errors.New("Bambu's answer isn't readable")
++		}
++	}
++	return resp.StatusCode, message, nil
++}
++
++func (s *Server) makerWorldGet(ctx context.Context, target string, out any) error {
++	session, err := loadMakerWorldSession(s.cfg.DataDir)
++	if err != nil {
++		return importError(503, "The saved MakerWorld sign-in can't be read. Sign in again on the server.")
++	}
++	if session == nil {
++		return importError(422, "This file needs a MakerWorld sign-in. Sign in on the server first.")
++	}
++	status, message, err := makerWorldRequest(ctx, makerWorldClient(), http.MethodGet, target, session.Token, nil, nil, out)
++	switch {
++	case err != nil:
++		return importError(422, "MakerWorld didn't send a usable answer. Try again in a moment.")
++	case status == 200:
++		return nil
++	case status == 401:
++		return importError(422, "The MakerWorld sign-in has expired. Sign in again on the server.")
++	case status == 403:
++		if message == "" {
++			message = "it may need a purchase, points or a new sign-in"
++		}
++		return importError(422, "MakerWorld refused this model: "+message)
++	case status == 404:
++		return importError(404, "MakerWorld couldn't find that model.")
++	case status == 418 || status == 429:
++		return importError(422, "MakerWorld is asking for a captcha or limiting downloads. Wait a few hours or download the 3MF in your browser.")
++	}
++	return importError(422, fmt.Sprintf("MakerWorld returned HTTP %d.", status))
++}
++
++func (s *Server) makerWorldModel(ctx context.Context, raw string) ([]urlImportFile, bool, error) {
++	u, err := url.Parse(strings.TrimSpace(raw))
++	if err != nil || strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.") != "makerworld.com" {
++		return nil, false, nil
++	}
++	id := urlModelID.FindStringSubmatch(u.Path)
++	if len(id) < 2 {
++		return nil, false, nil
++	}
++	if session, err := loadMakerWorldSession(s.cfg.DataDir); err == nil && session == nil {
++		return nil, false, nil
++	}
++	var design struct {
++		Title     string `json:"title"`
++		Instances []struct {
++			ID        int64  `json:"id"`
++			ProfileID int64  `json:"profileId"`
++			Title     string `json:"title"`
++		} `json:"instances"`
++	}
++	if err := s.makerWorldGet(ctx, makerWorldAPI+"/v1/design-service/design/"+id[1], &design); err != nil {
++		return nil, true, err
++	}
++	wanted := ""
++	if match := makerWorldProfile.FindStringSubmatch(u.Fragment); len(match) > 1 {
++		wanted = match[1]
++	}
++	files := []urlImportFile{}
++	for _, instance := range design.Instances {
++		if instance.ID <= 0 {
++			continue
++		}
++		name := strings.TrimSpace(instance.Title)
++		if name == "" {
++			name = strings.TrimSpace(design.Title)
++		}
++		if name == "" {
++			name = "model"
++		}
++		name = strings.NewReplacer("/", "-", "\\", "-").Replace(name)
++		file := urlImportFile{Name: name + ".3mf", URL: fmt.Sprintf("%s/v1/design-service/instance/%d/f3mf", makerWorldAPI, instance.ID)}
++		if wanted != "" && fmt.Sprint(instance.ProfileID) == wanted {
++			return []urlImportFile{file}, true, nil
++		}
++		files = append(files, file)
++	}
++	return files, true, nil
++}
++
++func (s *Server) makerWorldDownload(ctx context.Context, target string) (string, error) {
++	u, err := url.Parse(target)
++	if err != nil || u.Scheme+"://"+u.Host != makerWorldAPI || !makerWorldInstance.MatchString(u.Path) {
++		return target, nil
++	}
++	var file struct {
++		URL string `json:"url"`
++	}
++	if err := s.makerWorldGet(ctx, makerWorldAPI+u.Path+"?type=download", &file); err != nil {
++		return "", err
++	}
++	link, err := url.Parse(file.URL)
++	if err != nil || file.URL == "" {
++		return "", importError(422, "MakerWorld didn't return a download link for this file.")
++	}
++	host := strings.ToLower(link.Hostname())
++	if link.Scheme != "https" || !(strings.HasSuffix(host, ".bblmw.com") || strings.HasSuffix(host, ".amazonaws.com")) {
++		return "", importError(422, "MakerWorld returned a download link from an unknown host.")
++	}
++	return file.URL, nil
++}
++
++func makerWorldRefusal(status int, message string) error {
++	if status == 418 || status == 429 {
++		return errors.New("Bambu is asking for a captcha. Wait a few hours before you try again, or use --with-token.")
++	}
++	if message == "" {
++		message = fmt.Sprintf("HTTP %d", status)
++	}
++	return fmt.Errorf("Bambu refused the sign-in: %s", message)
++}
++
++func makerWorldAuthenticate(ctx context.Context, prompt func(label string, hidden bool) (string, error)) (string, error) {
++	account, err := prompt("Bambu account e-mail: ", false)
++	if err != nil {
++		return "", err
++	}
++	password, err := prompt("Password (hidden): ", true)
++	if err != nil {
++		return "", err
++	}
++	type answer struct {
++		AccessToken string `json:"accessToken"`
++		Token       string `json:"token"`
++		LoginType   string `json:"loginType"`
++		TFAKey      string `json:"tfaKey"`
++	}
++	client := makerWorldClient()
++	login := makerWorldAPI + "/v1/user-service/user/login"
++	var first answer
++	status, message, err := makerWorldRequest(ctx, client, http.MethodPost, login, "", nil, map[string]string{"account": account, "password": password}, &first)
++	if err != nil {
++		return "", err
++	}
++	if status != 200 {
++		return "", makerWorldRefusal(status, message)
++	}
++	if first.AccessToken != "" {
++		return first.AccessToken, nil
++	}
++	var second answer
++	if first.TFAKey != "" && first.LoginType != "verifyCode" {
++		code, err := prompt("Code from your authenticator app: ", false)
++		if err != nil {
++			return "", err
++		}
++		client.Jar, _ = cookiejar.New(nil)
++		if _, _, err = makerWorldRequest(ctx, client, http.MethodGet, makerWorldSignIn+"/api/csrf", "", nil, nil, nil); err != nil {
++			return "", err
++		}
++		origin, _ := url.Parse(makerWorldSignIn + "/")
++		csrf := ""
++		for _, cookie := range client.Jar.Cookies(origin) {
++			if cookie.Name == "bbl_csrf_token" {
++				csrf = cookie.Value
++			}
++		}
++		if csrf == "" {
++			return "", errors.New("Bambu didn't issue a security token. Try again later or use --with-token.")
++		}
++		status, message, err = makerWorldRequest(ctx, client, http.MethodPost, makerWorldSignIn+"/api/sign-in/tfa", "",
++			map[string]string{"x-bbl-csrf-token": csrf}, map[string]string{"tfaKey": first.TFAKey, "tfaCode": code}, &second)
++		if err != nil {
++			return "", err
++		}
++		if second.AccessToken == "" {
++			second.AccessToken = second.Token
++		}
++		if second.AccessToken == "" {
++			for _, cookie := range client.Jar.Cookies(origin) {
++				if cookie.Name == "token" {
++					second.AccessToken = cookie.Value
++				}
++			}
++		}
++	} else if first.LoginType == "verifyCode" {
++		code, err := prompt("Code from the e-mail Bambu just sent you: ", false)
++		if err != nil {
++			return "", err
++		}
++		status, message, err = makerWorldRequest(ctx, client, http.MethodPost, login, "", nil, map[string]string{"account": account, "code": code}, &second)
++		if err != nil {
++			return "", err
++		}
++	} else {
++		return "", makerWorldRefusal(status, message)
++	}
++	if status != 200 || second.AccessToken == "" {
++		return "", makerWorldRefusal(status, message)
++	}
++	return second.AccessToken, nil
++}
++
++func cliMakerWorld(args []string) error {
++	dataDir := env("ORCA_WEB_DATA_DIR", "data")
++	action := ""
++	if len(args) > 0 {
++		action = args[0]
++	}
++	switch action {
++	case "login":
++		flags := flag.NewFlagSet("makerworld login", flag.ContinueOnError)
++		withToken := flags.Bool("with-token", false, "paste an access token instead of signing in")
++		if err := flags.Parse(args[1:]); err != nil {
++			return err
++		}
++		input := bufio.NewReader(os.Stdin)
++		prompt := func(label string, hidden bool) (string, error) {
++			fmt.Fprint(os.Stdout, label)
++			if hidden {
++				restore, err := hideTerminalInput(os.Stdin.Fd())
++				if err != nil {
++					return "", errors.New("can't hide the input here; run this in a terminal (docker exec -it)")
++				}
++				defer fmt.Fprintln(os.Stdout)
++				defer restore()
++			}
++			line, err := input.ReadString('\n')
++			if err != nil {
++				return "", err
++			}
++			if hidden {
++				line = strings.TrimRight(line, "\r\n")
++			} else {
++				line = strings.TrimSpace(line)
++			}
++			if line == "" {
++				return "", errors.New("nothing entered, sign-in canceled")
++			}
++			return line, nil
++		}
++		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
++		defer cancel()
++		var token string
++		var err error
++		if *withToken {
++			token, err = prompt("Access token (hidden): ", true)
++			token = strings.TrimSpace(token)
++		} else {
++			token, err = makerWorldAuthenticate(ctx, prompt)
++		}
++		if err != nil {
++			return err
++		}
++		if err := saveMakerWorldSession(dataDir, token); err != nil {
++			return err
++		}
++		fmt.Fprintln(os.Stdout, "Signed in. MakerWorld links now import with your account.")
++		return nil
++	case "status":
++		session, err := loadMakerWorldSession(dataDir)
++		if err != nil {
++			return err
++		}
++		if session == nil {
++			fmt.Fprintln(os.Stdout, "Not signed in to MakerWorld.")
++			return nil
++		}
++		fmt.Fprintf(os.Stdout, "MakerWorld sign-in saved on %s.\n", session.Created.Format("2006-01-02"))
++		return nil
++	case "logout":
++		if err := os.Remove(makerWorldSessionPath(dataDir)); err != nil && !errors.Is(err, os.ErrNotExist) {
++			return err
++		}
++		fmt.Fprintln(os.Stdout, "Signed out of MakerWorld on this server.")
++		return nil
++	}
++	return usage("run pancakeslicer makerworld login, status or logout.")
++}
+diff --git a/server/terminal_linux.go b/server/terminal_linux.go
+new file mode 100644
+index 00000000..f2778b10
+--- /dev/null
++++ b/server/terminal_linux.go
+@@ -0,0 +1,21 @@
++package main
++
++import (
++	"syscall"
++	"unsafe"
++)
++
++func hideTerminalInput(fd uintptr) (func(), error) {
++	var state syscall.Termios
++	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, syscall.TCGETS, uintptr(unsafe.Pointer(&state))); errno != 0 {
++		return nil, errno
++	}
++	hidden := state
++	hidden.Lflag &^= syscall.ECHO
++	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, syscall.TCSETS, uintptr(unsafe.Pointer(&hidden))); errno != 0 {
++		return nil, errno
++	}
++	return func() {
++		syscall.Syscall(syscall.SYS_IOCTL, fd, syscall.TCSETS, uintptr(unsafe.Pointer(&state)))
++	}, nil
++}
+diff --git a/server/terminal_other.go b/server/terminal_other.go
+new file mode 100644
+index 00000000..0592eb02
+--- /dev/null
++++ b/server/terminal_other.go
+@@ -0,0 +1,9 @@
++//go:build !linux
++
++package main
++
++import "errors"
++
++func hideTerminalInput(uintptr) (func(), error) {
++	return nil, errors.New("not supported on this system")
++}
